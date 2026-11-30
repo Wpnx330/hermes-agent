@@ -15,6 +15,7 @@ The cron subsystem provides scheduled task execution — from simple one-shot de
 | `cron/jobs.py` | Job model, storage, atomic read/write to `jobs.json` |
 | `cron/jobs_time.py` | Per-job `timezone` / `grace_minutes` knobs: validation, tolerant reads, due-scan zone |
 | `cron/scheduler.py` | Scheduler loop — due-job detection, execution, repeat tracking |
+| `cron/stop_guard.py` | Delivery-time premature-stop guard — bounces an incomplete final response once |
 | `tools/cronjob_tools.py` | Model-facing `cronjob_manage` tool registration and handler |
 | `gateway/run.py` | Gateway integration — cron ticking in the long-running loop |
 | `hermes_cli/cron.py` | CLI `hermes cron` subcommands |
@@ -330,6 +331,42 @@ Each cron job runs in a completely fresh agent session:
   facts carry over; per-run conversation context does not)
 - The prompt must be self-contained — cron jobs cannot ask clarifying questions
 - The `cronjob` toolset is disabled (recursion guard)
+
+### Premature-stop guard (completion-law bounce)
+
+GLM-5.3-Flash cron runs occasionally fire the stop token right after an announcement
+line ("Step 2 — …"), delivering the interim announcement as the final report.
+`cron/stop_guard.py` enforces the prompt's own completion law at delivery time, inside
+the cron run path only (interactive chats are never touched):
+
+1. **Detection.** The guard is armed per job (`arm_guard`): only jobs whose prompt
+   carries the `COMPLETION LAW (anti-truncation)` paragraph participate. After the
+   agent's turn, a non-empty final response that lacks the literal
+   `=== END OF REPORT ===` line — and is not exactly `[SILENT]` — is incomplete.
+   Detection is pure and total: any surprise (odd types, empty text) degrades to
+   "deliver as-is".
+2. **Single bounce.** `bounce_premature_stop` appends ONE user nudge to the running
+   conversation (the same inactivity-watchdogged loop) and delivers the second final
+   response; a second incomplete final is delivered as-is. Never two bounces, never a
+   failed run, never a raise into `run_job` — every step falls back to delivering the
+   original response.
+3. **Evidence before the bounce.** Each detection hit atomically persists
+   (`<home>/logs/stop_guard/`, temp + `os.replace`) `<stem>.json` — model, provider,
+   base URL, request id, finish/stop reason, response and reasoning tails, tool
+   calls — and, when a request snapshot exists, `<stem>.request.json`, the full
+   completion request body exactly as sent for verbatim replay. Both are written
+   BEFORE the nudge is appended; the stem encodes timestamp, job id and attempt
+   (1 = the incomplete final, 2 = the second response).
+4. **Redaction.** Because captures persist to disk, auth-shaped header values in the
+   saved request body (`Authorization`, `X-API-Key`, `Cookie`,
+   `Proxy-Authorization`, case-insensitive) are redacted to `***`.
+
+The evidence snapshot is opt-in per agent (`agent._stop_guard_capture`, implemented in
+`agent/llm_call_evidence.py`): the most recent provider call is captured right after
+the response returns — the as-sent state — and cleared when the guard arms and after
+each read-and-persist, so a later read can never mistake a previous attempt's evidence
+for the current one. Unarmed agents pay one `getattr` per API call and see zero
+behavior change.
 
 ## Skill-Backed Jobs
 

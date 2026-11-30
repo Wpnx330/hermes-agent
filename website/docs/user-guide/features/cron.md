@@ -548,6 +548,20 @@ cron:
   retry_unreachable: false   # default true; disables the automatic re-runs
 ```
 
+### Truncated reports get one automatic retry
+
+A model occasionally fires its stop token right after an announcement line, so
+the "report" that arrives is just that announcement. Jobs whose prompt carries
+the **COMPLETION LAW (anti-truncation)** paragraph — the one requiring every
+final response to end with the literal `=== END OF REPORT ===` line — are
+checked at delivery time: if the final response lacks that line (and is not
+exactly `[SILENT]`), Hermes appends one automatic nudge telling the agent to
+finish the remaining work, and delivers the completed report instead. This
+happens at most once per run — the second response is delivered as-is — and
+the check can never fail the run. When a bounce happened, the evidence (what
+the model returned and the exact request that produced it) is kept under
+`logs/stop_guard/` in the profile's home directory for inspection.
+
 ### Holding a job through a closed provider usage window
 
 The mirror case: the provider says exactly how long it will stay closed. When
