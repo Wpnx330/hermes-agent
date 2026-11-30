@@ -2606,10 +2606,23 @@ def run_job(
             session_db=_session_db)
         _audit = _FireAudit(job, job_id, model)
 
+        # Cron premature-stop guard (cron/stop_guard.py): arm per-call evidence capture when
+        # this job's prompt carries the completion law; unarmed jobs are untouched.
+        from cron.stop_guard import arm_guard as _arm_stop_guard
+        _arm_stop_guard(agent, prompt)
+
         result = _run_agent_with_watchdog(
             agent, prompt, job, job_id, job_name, scope.task_id, cancel_event,
             worker_state=_worker_state)
         final_response = _final_response_from_result(result, job_id, job_name, AIAgent)
+        # Same guard, delivery-time enforcement: one bounce (a user nudge appended to the
+        # running conversation) when the final text lacks the law's END-OF-REPORT marker.
+        from cron.stop_guard import bounce_premature_stop as _bounce_premature_stop
+        final_response = _bounce_premature_stop(
+            agent, final_response, prompt, job_id,
+            rerun=lambda nudge: _run_agent_with_watchdog(
+                agent, nudge, job, job_id, job_name, scope.task_id, cancel_event,
+                worker_state=_worker_state))
         if (setup.fallback_notice and final_response.strip() and not _is_cron_silence_response(final_response)
                 and _cron_failure_marker_error(final_response) is None):
             # Pre-agent provider switch (#74349) rides with the delivered report; silence and the
