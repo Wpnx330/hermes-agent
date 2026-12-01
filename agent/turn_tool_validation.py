@@ -1,41 +1,153 @@
 """Tool-call validation for the conversation turn loop: unknown tool names (with
-auto-repair and the 3-strike partial exit) and malformed JSON arguments (retry, then
+auto-repair, a 3-strike retry ladder that always recovers via error tool results, and
+JSONL evidence capture for every rejection) and malformed JSON arguments (retry, then
 recovery tool results).
 
 Role alternation is preserved on every path: an invalid batch is answered with tool-role
-error results (never a user message), and the exits close any open tool-result tail
-(#48879). Nothing here imports ``agent.conversation_loop`` at module level (cycle).
+error results (never a user message), and every rejection is appended to
+``<hermes_home>/logs/tool_call_failures.jsonl`` (best effort — an evidence failure can
+never break validation). Exits close any open tool-result tail (#48879). Nothing here
+imports ``agent.conversation_loop`` at module level (cycle).
 """
 
 from __future__ import annotations
 
 import json
 import logging
+import os
 from dataclasses import dataclass
-from typing import Any, Dict, List, Optional
+from datetime import UTC, datetime
+from pathlib import Path
+from typing import Any, Optional
 
 from agent.message_metadata import append_message
 from agent.message_sanitization import (close_interrupted_tool_sequence, coalesce_tool_call_id,
                                           normalize_provider_tool_call_ids)
 from agent.turn_failure_copy import site_copy, stamp_failure
-from hermes_constants import FINISH_REASON_LENGTH
+from hermes_constants import FINISH_REASON_LENGTH, get_hermes_home
+from hermes_dir_acl import make_user_dir
 
 logger = logging.getLogger("agent.conversation_loop")
 
+# Raw failed tool-call evidence (diagnostics for silent provider breakage): one JSONL
+# record per invalid-name rejection in <hermes_home>/logs/tool_call_failures.jsonl.
+_EVIDENCE_FILENAME = "tool_call_failures.jsonl"
+_ROTATE_BYTES = 64 * 1024 * 1024
+_MAX_FIELD_CHARS = 16384  # per-field cap; larger fields are head+tail truncated
+_TAIL_CHARS = 16384  # content_raw / raw_output keep only the tail
+_O_NOFOLLOW = getattr(os, "O_NOFOLLOW", 0)
 
-@dataclass
-class ToolValidationVerdict:
-    """Outcome of ``validate_tool_calls``.
 
-    ``action``: ``"ok"`` (dispatch the calls), ``"continue"`` (re-issue the API call —
-    error results / retry state were recorded) or ``"return"`` (terminal partial
-    result in ``result``). ``mixed_invalid_batch`` is True when the batch contains BOTH
-    valid and unknown tool names: only the invalid calls get error results, the valid
-    ones run."""
+def _truncate_field(value: Any, limit: int = _MAX_FIELD_CHARS) -> Any:
+    """Head+tail truncation for oversized string fields; other types pass through."""
+    text = value if isinstance(value, str) else None
+    if text is None or len(text) <= limit:
+        return value
+    keep = limit // 2
+    return text[:keep] + "\n...[truncated]...\n" + text[-keep:]
 
-    action: str
-    result: Optional[dict[str, Any]]
-    mixed_invalid_batch: bool
+
+def _tool_call_entry(tc: Any) -> dict[str, Any]:
+    """Verbatim ``{name, arguments, call_id}`` for one tool call, fields capped."""
+    entry: dict[str, Any] = {
+        "name": tc.function.name,
+        "arguments": _truncate_field(tc.function.arguments),
+        "call_id": coalesce_tool_call_id(tc),
+    }
+    if any(
+        isinstance(field, str) and len(field) > _MAX_FIELD_CHARS
+        for field in (entry["name"], entry["arguments"], entry["call_id"])
+    ):
+        entry["truncated"] = True
+    return entry
+
+
+def _evidence_record(
+    agent: Any, *, stage: str, attempt: int, finish_reason: Any,
+    tool_calls: list[Any], assistant_message: Any,
+) -> dict[str, Any]:
+    """One rejection-event record. ``stage``: ``mixed_reject`` | ``invalid_retry`` |
+    ``recovered`` (the strike-3 event, which now recovers instead of exiting).
+
+    ``raw_output`` is None: the pre-parse tool-call text is not retained anywhere
+    reachable at validation time — streaming accumulators materialize deltas and the
+    non-streaming SDK response arrives already parsed. Population site for future
+    work: per-response ``provider_data["raw_tool_call_text"]``.
+
+    ``attempt`` is the strike counter at decision time; mixed batches record the
+    counter WITHOUT advancing it, so their ``attempt`` is informational context,
+    not a strike number.
+    """
+    content = getattr(assistant_message, "content", None)
+    content_text = str(content or "")
+    return {
+        "ts_utc": datetime.now(UTC).isoformat().replace("+00:00", "Z"),
+        "session_id": getattr(agent, "session_id", None),
+        "stage": stage,
+        "attempt": attempt,
+        "model": getattr(agent, "model", None),
+        "provider": getattr(agent, "provider", None),
+        "finish_reason": finish_reason,
+        "tool_calls": [_tool_call_entry(tc) for tc in tool_calls],
+        "content_raw": content_text[-_TAIL_CHARS:] or None,
+        "raw_output": None,
+    }
+
+
+def _append_evidence(record: dict[str, Any]) -> Optional[Path]:
+    """Append one JSONL record to ``<hermes_home>/logs/tool_call_failures.jsonl``.
+
+    Best effort: a failure logs at DEBUG and returns None — evidence must never break
+    validation or the turn. Rotates to ``tool_call_failures.jsonl.1`` past 64 MiB;
+    the directory is 0700 and the file 0600 because arguments may embed secrets
+    (POSIX-enforced: the mode is also chmod-applied when the directory pre-exists
+    looser; on platforms without ``O_NOFOLLOW``/``fchmod`` those protections
+    degrade silently).
+    """
+    try:
+        directory = Path(get_hermes_home()) / "logs"
+        make_user_dir(directory, mode=0o700, parents=True, exist_ok=True)
+        try:
+            os.chmod(directory, 0o700)  # enforce even when the dir pre-exists looser
+        except OSError:
+            logger.debug("tool-call validation: could not enforce 0700 on %s", directory, exc_info=True)
+        path = directory / _EVIDENCE_FILENAME
+        try:
+            oversized = path.stat().st_size > _ROTATE_BYTES
+        except OSError:
+            oversized = False  # missing/unreadable file: just append
+        if oversized:
+            os.replace(path, path.with_name(_EVIDENCE_FILENAME + ".1"))
+        fd = os.open(
+            path, os.O_WRONLY | os.O_CREAT | os.O_APPEND | _O_NOFOLLOW, 0o600,
+        )
+        try:
+            if hasattr(os, "fchmod"):
+                os.fchmod(fd, 0o600)
+            payload = memoryview((json.dumps(record, ensure_ascii=False, default=str) + "\n").encode("utf-8"))
+            while payload:  # write-all: os.write may short-write and corrupt the JSONL line
+                payload = payload[os.write(fd, payload):]
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return path
+    except Exception:
+        logger.debug("tool-call validation: evidence write failed", exc_info=True)
+        return None
+
+
+def _capture_evidence(
+    agent: Any, *, stage: str, attempt: int, finish_reason: Any,
+    tool_calls: list[Any], assistant_message: Any,
+) -> None:
+    """Record one invalid-name rejection event; never raises."""
+    try:
+        _append_evidence(_evidence_record(
+            agent, stage=stage, attempt=attempt, finish_reason=finish_reason,
+            tool_calls=tool_calls, assistant_message=assistant_message,
+        ))
+    except Exception:
+        logger.debug("tool-call validation: evidence capture failed", exc_info=True)
 
 
 def _preview_name(name: str) -> str:
@@ -53,10 +165,26 @@ def _append_tool_error_results(messages, tool_calls, content_for) -> None:
         })
 
 
+@dataclass
+class ToolValidationVerdict:
+    """Outcome of ``validate_tool_calls``.
+
+    ``action``: ``"ok"`` (dispatch the calls), ``"continue"`` (re-issue the API call —
+    error results / retry state were recorded) or ``"return"`` (terminal partial
+    result in ``result``). ``mixed_invalid_batch`` is True when the batch contains BOTH
+    valid and unknown tool names: only the invalid calls get error results, the valid
+    ones run."""
+
+    action: str
+    result: Optional[dict[str, Any]]
+    mixed_invalid_batch: bool
+
+
 def _partial_exit(agent, messages, conversation_history, api_call_count, final_response: str) -> dict[str, Any]:
-    """Terminal partial result. Prior retries or an earlier tool batch leave a tool-result
-    tail; close it as interrupt aborts do so the next turn is not tool→user (#48879).
-    This path never reaches finalize_turn, so persist here."""
+    """Terminal partial result (truncated-args refusal only now). Prior retries or an
+    earlier tool batch leave a tool-result tail; close it as interrupt aborts do so the
+    next turn is not tool→user (#48879). This path never reaches finalize_turn, so
+    persist here."""
     close_interrupted_tool_sequence(messages, final_response)
     agent._persist_session(messages, conversation_history)
     return stamp_failure({
@@ -74,10 +202,11 @@ def validate_tool_calls(
     conversation_history: Any, api_call_count: int, effective_task_id: Any,
 ) -> ToolValidationVerdict:
     """Validate ``assistant_message.tool_calls`` in place (ids uniquified, names
-    repaired, dict/empty args normalized to JSON strings). Strikes for invalid names
-    advance only when a turn has NO valid call, so a degenerate model still halts at
-    3; args cut off mid-stream (routers rewrite ``length`` → ``tool_calls``) are refused
-    outright rather than retried."""
+    repaired, dict/empty args normalized to JSON strings). An all-invalid batch gets
+    up to 3 retry rounds of error tool results (the counter then resets and the
+    ladder restarts — the turn never dies on invalid names); args cut off mid-stream
+    (routers rewrite ``length`` → ``tool_calls``) are refused outright rather than
+    retried."""
     from agent.conversation_loop import _invalid_tool_name_error_content
 
     tool_calls = assistant_message.tool_calls
@@ -114,7 +243,8 @@ def validate_tool_calls(
     invalid_tool_calls = [tc.function.name for tc in tool_calls if tc.function.name not in valid_names]
     # Mixed batch: error-result ONLY the invalid calls and run the valid
     # ones; voiding the turn discards real work. Strikes advance only when a
-    # turn has NO valid call, so a degenerate model still halts at 3.
+    # turn has NO valid call; strike 3 recovers (counter resets, ladder
+    # restarts) rather than voiding the turn.
     _mixed_invalid_batch = bool(invalid_tool_calls) and any(
         tc.function.name in valid_names for tc in tool_calls
     )
@@ -125,21 +255,27 @@ def validate_tool_calls(
             f"⚠️  Unknown tool '{_preview_name(invalid_tool_calls[0])}' in batch — erroring that call, "
             f"executing {_n_valid} valid call(s)"
         )
+        _capture_evidence(
+            agent, stage="mixed_reject", attempt=agent._invalid_tool_retries,
+            finish_reason=finish_reason, tool_calls=tool_calls,
+            assistant_message=assistant_message,
+        )
     elif invalid_tool_calls:
         agent._invalid_tool_retries += 1
         # Return helpful error to model — model can agent-correct next turn
         invalid_preview = _preview_name(invalid_tool_calls[0])
         agent._buffer_vprint(f"⚠️  Unknown tool '{invalid_preview}' — sending error to model for agent-correction ({agent._invalid_tool_retries}/3)")
 
-        if agent._invalid_tool_retries >= 3:
-            agent._flush_status_buffer()
-            agent._vprint(f"{agent.log_prefix}❌ Max retries (3) for invalid tool calls exceeded. Stopping as partial.", force=True, diagnostic=True)
-            agent._invalid_tool_retries = 0
-            return _verdict("return", _partial_exit(
-                agent, messages, conversation_history, api_call_count,
-                f"Model generated invalid tool call: {invalid_preview}",
-            ))
+        _stage = "invalid_retry" if agent._invalid_tool_retries < 3 else "recovered"
+        _capture_evidence(
+            agent, stage=_stage, attempt=agent._invalid_tool_retries,
+            finish_reason=finish_reason, tool_calls=tool_calls,
+            assistant_message=assistant_message,
+        )
 
+        # Strike 3 gets the same treatment as strikes 1-2: error tool results the
+        # model can recover from, then the counter resets — a 4th consecutive bad
+        # batch starts the ladder again instead of voiding the whole turn.
         append_message(messages, agent._build_assistant_message(assistant_message, finish_reason))
         # See _invalid_tool_name_error_content for the blank-name anti-priming rationale (#47967).
         _append_tool_error_results(
@@ -150,6 +286,8 @@ def validate_tool_calls(
                 else "Skipped: another tool call in this turn used an invalid name. Please retry this tool call."
             ),
         )
+        if agent._invalid_tool_retries >= 3:
+            agent._invalid_tool_retries = 0  # ladder restarts: strike 4 begins a fresh 1..3 cycle
         return _verdict("continue")
     # Reset retry counter on successful tool call validation
     agent._invalid_tool_retries = 0

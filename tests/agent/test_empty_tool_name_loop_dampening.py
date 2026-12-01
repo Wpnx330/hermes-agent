@@ -140,6 +140,14 @@ def agent_env():
     for mod in list(sys.modules):
         if mod == "run_agent" or mod.startswith("agent.") or mod.startswith("tools.") or mod.startswith("hermes_"):
             del sys.modules[mod]
+    # hermes_bootstrap's module body runs activate_dependencies() at import; that
+    # probes <repo>/../manifest.json — the guarded REAL hermes home whenever the
+    # checkout lives under ~/.hermes. These tests never need venv activation, so
+    # stub the activator to a no-op for the import and restore after. (The module
+    # body itself is guard-safe, as is recover_if_needed, which runs before it.)
+    import pm.environments as _pm_env
+    _saved_activator = _pm_env.activate_dependencies
+    _pm_env.activate_dependencies = lambda *_args, **_kwargs: None
     from run_agent import AIAgent
 
     agent = AIAgent(
@@ -172,6 +180,7 @@ def agent_env():
             os.environ.pop("HERMES_HOME", None)
         else:
             os.environ["HERMES_HOME"] = prev_home
+        _pm_env.activate_dependencies = _saved_activator
 
 
 def _tool_results(handler) -> list[str]:
@@ -245,23 +254,36 @@ def test_mixed_batch_preserves_tool_call_result_pairing(agent_env):
 
 
 
-def test_invalid_tool_exhaustion_closes_tool_tail(agent_env):
-    """Invalid-tool 3-strike partial must not leave a durable tool→user tail (#48879 class).
+def test_invalid_tool_strike3_recovers_turn_not_partial(agent_env):
+    """Strike 3 no longer voids the turn (#48879 class kept, death removed).
 
-    Retries <3 append assistant+error tool rows, so the transcript already ends
-    on ``tool`` before the exhaustion early-return. That return must close the
-    sequence (same contract as interrupt aborts) so the next user turn is not
-    ``tool → user`` for strict providers.
+    Retries append assistant+error tool rows, so the transcript already ends
+    on ``tool``; strike 3 now gets that SAME treatment and continues instead of
+    exiting as a partial — the third bad batch's error results close the tool
+    tail exactly as strikes 1-2 always did, and the model can still recover in
+    a later round.
     """
     agent, handler = agent_env
     for _ in range(3):
         handler.response_queue.append(_tc_resp("frobnicate_xyz", "{}"))
+    handler.response_queue.append(_text_resp("Recovered in plain text."))
 
     result = agent.run_conversation("degenerate", conversation_history=[], task_id="t")
 
-    assert result.get("partial", False)
+    # The turn COMPLETES instead of ending partial with "Model generated invalid tool call:".
+    assert not result.get("partial", False)
+    assert result.get("completed", True)
     msgs = result.get("messages") or []
     assert msgs, "expected persisted conversation messages"
-    assert msgs[-1].get("role") == "assistant"
-    assert "invalid tool call" in (msgs[-1].get("content") or "").lower()
+    # Exactly three assistant retry rounds happened before the model gave up on the
+    # phantom tool and answered in plain text.
+    assistant_batches = [
+        m for m in msgs
+        if isinstance(m, dict) and m.get("role") == "assistant" and m.get("tool_calls")
+    ]
+    assert len(assistant_batches) == 3
+    # Every tool_call keeps a matching tool result (strict-provider invariant).
+    tool_results = [m for m in msgs if isinstance(m, dict) and m.get("role") == "tool"]
+    assert len(tool_results) == 3
+    assert result.get("final_response") == "Recovered in plain text."
 
