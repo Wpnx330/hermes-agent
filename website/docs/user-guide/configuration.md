@@ -1394,6 +1394,24 @@ The evidence that feeds this guard (which test/lint/build commands ran, which fi
 
 For a user/plugin policy gate at the same point — keep the agent going with your own checks — see the [`pre_verify` hook](./features/hooks.md#pre_verify).
 
+## Premature-Stop Continuation Nudges (`stops`)
+
+Some models occasionally fire the stop token right after an announcement line ("Here is the plan:"), so a turn reports complete while the answer is half-delivered. The premature-stop guard detects that shape — a clean text stop (`finish_reason: "stop"`), no tool calls, content ending with a literal `:` — and appends **one** continuation nudge as a user message so the model delivers the rest, instead of the user having to type "continue".
+
+```yaml
+stops:
+  interactive_guard: false   # guard interactive (chat) sessions; off by default
+  continue_attempts: 1       # max continuation nudges per turn (shared with the cron guard)
+```
+
+`stops` is a **top-level key** — a sibling of `agent:`, not nested under it. Writing `agent.stops.interactive_guard` in config.yaml is silently ignored.
+
+`interactive_guard` extends the guard to interactive sessions (CLI, TUI, Telegram/Discord/Slack and the other messaging surfaces). It is **off by default** — fresh installs ship `false` and nothing turns it on implicitly, so enabling it is an explicit opt-in. Cron jobs are never handled by the interactive guard: they keep their own delivery-time guard described in [Truncated reports get one automatic retry](./features/cron.md#truncated-reports-get-one-automatic-retry).
+
+Once per turn: when a nudged turn stops on a colon a second time, that response passes through untouched — Hermes never nudges twice in one turn. `continue_attempts` (default 1) raises the cap for turn types that legitimately need more than one bounce; the same setting caps the cron guard's retry.
+
+Every fired nudge appends one JSONL evidence record (what the model returned, the finish reason, the last 300 characters of the response, and the post-continuation outcome — a tool call or plain text) under `logs/stop_guard/interactive.jsonl` in the profile's home directory, next to the cron guard's captures.
+
 ## Standing Goals (`/goal`)
 
 When a standing goal is active, Hermes judges whether each assistant response satisfies it. If not, it feeds a continuation prompt back into the same session and keeps working until the goal is done, the turn budget is exhausted, or the user pauses/clears it. The turn budget is the real backstop — judge failures fail **open** (continue) so a flaky judge never wedges progress.

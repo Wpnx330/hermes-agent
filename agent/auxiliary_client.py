@@ -6258,7 +6258,7 @@ def _with_custom_endpoint_extra_body(
     """Layer the destination custom provider's ``extra_body`` UNDER the task/caller body.
 
     The main agent merges a ``custom_providers`` / ``providers:`` entry's ``extra_body`` into every
-    request to that endpoint (``agent_init._merge_custom_provider_extra_body``); an aux request routed
+    request to that endpoint (``agent.agent_init_custom_provider._merge_custom_provider_extra_body``); an aux request routed
     to the same entry must carry it too, or a proxy that 400s without e.g. a ``user`` field breaks
     smart approval, titles and compression (#103738). Resolved per destination with the agent's own
     matcher, so a fallback to another provider never inherits it; ``auxiliary.<task>.extra_body`` and
@@ -6266,7 +6266,7 @@ def _with_custom_endpoint_extra_body(
     if not base_url:
         return extra_body
     try:
-        from agent.agent_init import _custom_provider_extra_body_for_agent
+        from agent.agent_init_custom_provider import _custom_provider_extra_body_for_agent
         from hermes_cli.config import get_compatible_custom_providers, load_config_readonly
         inherited = _custom_provider_extra_body_for_agent(
             provider=provider or "", model=model or "", base_url=str(base_url),

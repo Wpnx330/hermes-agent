@@ -34,6 +34,11 @@ from agent.model_metadata import (
     MINIMUM_CONTEXT_LENGTH, fetch_model_metadata, is_local_endpoint
 )
 from agent.agent_init_ollama import _clamp_compressor_to_ollama_num_ctx, _configure_ollama_num_ctx
+from agent.agent_init_custom_provider import (
+    _custom_provider_runtime_ids,
+    _merge_custom_provider_extra_body,
+    _normalize_custom_provider_name,
+)
 from agent.agent_init_compression_notice import _emit_compression_summary
 from agent.primary_runtime_snapshot import _snapshot_primary_runtime
 from agent.process_bootstrap import _install_safe_stdio
@@ -126,19 +131,6 @@ def _context_route_mismatch(
     )
 
 
-def _normalize_custom_provider_name(value: Any) -> str:
-    """Mirror runtime normalization for a requested custom-provider identity."""
-    return str(value or "").strip().lower().replace(" ", "-")
-
-
-def _custom_provider_runtime_ids(value: Any) -> set[str]:
-    """Return raw/menu identities that runtime accepts for a configured name."""
-    normalized = _normalize_custom_provider_name(value)
-    if not normalized:
-        return set()
-    return {normalized, f"custom:{normalized}"}
-
-
 def _resolve_compression_threshold(
     global_threshold: float, model_cthresh: Optional[float], *, model: Optional[str] = None,
     is_codex_autoraise: bool,
@@ -156,75 +148,6 @@ def _resolve_compression_threshold(
             return global_threshold, None
         return model_cthresh, {"model": model, "from": global_threshold, "to": model_cthresh}
     return model_cthresh, None
-
-
-def _normalized_custom_base_url(value: Any) -> str:
-    if not isinstance(value, str):
-        return ""
-    return value.strip().rstrip("/")
-
-
-def _custom_provider_model_matches(agent_model: str, entry: dict[str, Any]) -> bool:
-    agent_model_norm = str(agent_model or "").strip().lower()
-    # Multi-model entries (`providers.<name>.models` mapping / legacy `models:` list):
-    # matching ANY catalog entry counts, else a provider whose `model` differs from the
-    # session model drops its extra_body (e.g. OpenAI service_tier) → wrong billing tier.
-    models = entry.get("models")
-    catalog = [str(m).strip().lower() for m in models] if isinstance(models, (dict, list, tuple)) else []
-    if catalog and agent_model_norm in catalog:
-        return True
-    provider_model = str(entry.get("model", "") or "").strip().lower()
-    return (not provider_model and not catalog) or provider_model == agent_model_norm
-
-
-def _custom_provider_extra_body_for_agent(
-    *, provider: str, model: str, base_url: str, custom_providers: list[dict[str, Any]]
-) -> Optional[dict[str, Any]]:
-    provider_norm = (provider or "").strip().lower()
-    if provider_norm != "custom" and not provider_norm.startswith("custom:"):
-        return None
-    provider_key_filter = provider_norm.partition(":")[2].strip()
-    target_url = _normalized_custom_base_url(base_url)
-    if not target_url:
-        return None
-
-    fallback: Optional[dict[str, Any]] = None
-    for entry in custom_providers or []:
-        if not isinstance(entry, dict):
-            continue
-        entry_keys = {
-            str(entry.get("provider_key", "") or "").strip().lower(),
-            str(entry.get("name", "") or "").strip().lower(),
-        }
-        if provider_key_filter and provider_key_filter not in entry_keys:
-            continue
-        if _normalized_custom_base_url(entry.get("base_url")) != target_url:
-            continue
-        extra_body = entry.get("extra_body")
-        if not isinstance(extra_body, dict) or not extra_body:
-            continue
-        if str(entry.get("model", "") or "").strip():
-            if _custom_provider_model_matches(model, entry):
-                return dict(extra_body)
-        elif fallback is None:
-            fallback = dict(extra_body)
-    return fallback
-
-
-def _merge_custom_provider_extra_body(agent, custom_providers: list[dict[str, Any]]) -> None:
-    extra_body = _custom_provider_extra_body_for_agent(
-        provider=agent.provider, model=agent.model, base_url=agent.base_url,
-        custom_providers=custom_providers,
-    )
-    if not extra_body:
-        return
-    overrides = dict(getattr(agent, "request_overrides", {}) or {})
-    merged_extra_body = dict(extra_body)
-    existing_extra_body = overrides.get("extra_body")
-    if isinstance(existing_extra_body, dict):
-        merged_extra_body.update(existing_extra_body)
-    overrides["extra_body"] = merged_extra_body
-    agent.request_overrides = overrides
 
 
 def _normalize_run_budget_seconds(value) -> Optional[float]:
@@ -1303,6 +1226,16 @@ def _apply_agent_section(agent, _agent_cfg):
 
     # "auto" (codex_responses only), true (all api_modes), false, or model substrings.
     agent._intent_ack_continuation = _agent_section.get("intent_ack_continuation", "auto")
+
+    # Interactive premature-stop guard (agent/interactive_stop_guard.py): OFF by default;
+    # bare cron lanes stay on cron/stop_guard.py and never enter this path. A malformed
+    # section or cap degrades to the defaults (off, 1) — hardened parsing only.
+    _stops_section = _cfg_dict(_agent_cfg, "stops")
+    agent._stops_interactive_guard = bool(_stops_section.get("interactive_guard", False))
+    try:
+        agent._stops_continue_attempts = max(1, int(_stops_section.get("continue_attempts", 1)))
+    except (TypeError, ValueError):
+        agent._stops_continue_attempts = 1
 
     # Responses `text.verbosity`: "" / unknown value = not sent (never flips the provider default).
     _verbosity = str(_agent_section.get("text_verbosity") or "").strip().lower()

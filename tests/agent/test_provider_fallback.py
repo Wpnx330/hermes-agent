@@ -433,7 +433,7 @@ class TestFallbackExtraBodyReResolution:
             },
         ]
         # Simulate the init-time merge: provider extra_body + caller keys
-        # (caller wins on conflict — agent_init._merge_custom_provider_extra_body).
+        # (caller wins on conflict — agent.agent_init_custom_provider._merge_custom_provider_extra_body).
         merged = {"enable_thinking": True, "old_only": 1}
         merged.update(caller_extra_body or {})
         agent.request_overrides = {"extra_body": merged}

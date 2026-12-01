@@ -368,6 +368,40 @@ each read-and-persist, so a later read can never mistake a previous attempt's ev
 for the current one. Unarmed agents pay one `getattr` per API call and see zero
 behavior change.
 
+#### Interactive guard (`agent/interactive_stop_guard.py`)
+
+The interactive sibling of the same guard: with `stops.interactive_guard` (off by
+default), non-cron sessions get one continuation nudge when a final text response is
+a clean stop (`finish_reason="stop"`, zero tool calls) ending with a literal `:`.
+It rides the turn loop instead of the delivery path:
+
+1. **Gate.** `_interactive_colon_stop_nudge` sits in the text-final stop-gate ladder
+   (`agent/turn_stop_gates.py::apply_stop_gates`), after the kanban gate. The gate
+   requires `agent.platform != "cron"` — bare cron lanes stay on `cron/stop_guard.py`
+   — and spends the per-turn cap before anything else, so an over-cap turn is a
+   pass-through.
+2. **One nudge per turn.** `stops.continue_attempts` (default 1, the same knob the
+   cron guard's retry shares) caps the firings; the counter
+   (`agent._interactive_stop_nudges`) resets at the top of `run_conversation`. The
+   nudge is a constant user-role message (`CONTINUE_NUDGE`) — no model content is
+   ever interpolated into it, so a hostile response cannot inject instructions
+   through it. Detection (`colon_stop_needs_continuation`) is pure and total: any
+   surprise degrades to "deliver as-is".
+3. **Evidence.** A `fired` JSONL record is appended to
+   `<home>/logs/stop_guard/interactive.jsonl` BEFORE the nudge is appended (the cron
+   guard's evidence-before-bounce posture), and a `resolved` record lands once the
+   continuation produces rows — `outcome` is `tool_call` when a tool/assistant-tool
+   row followed the nudge, else `text`. Writes are best-effort (`os.fsync`, no
+   temp+rename — append-only JSONL) and never fail the turn.
+
+Differences from the cron guard worth knowing before changing either: there is no
+request-snapshot capture here (the gate sees the final message, not the call
+buffer), so the record's `stop_reason` is always `null`; the synthetic nudge row is
+flagged `_interactive_stop_synthetic` and registered in the scaffolding-flag tables
+(`agent/session_persistence.py`, `agent/turn_finalizer.py`,
+`agent/conversation_compression.py`) so persistence, finalizer verification and
+compression treat it exactly like a verification-continuation nudge.
+
 ## Skill-Backed Jobs
 
 A cron job can attach one or more skills via the `skills` field. At execution time:

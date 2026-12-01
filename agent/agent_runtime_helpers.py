@@ -2059,9 +2059,9 @@ def create_openai_client(agent, client_kwargs: dict, *, reason: str, shared: boo
 def _apply_switched_provider_request_overrides(agent, new_provider):
     """Re-derive the switched-to provider's ``request_overrides`` (custom_providers ``extra_body``).
     Matches by provider key, base_url AND model (same rule as
-    ``agent_init._merge_custom_provider_extra_body``) so a different model at the same endpoint
+    ``agent.agent_init_custom_provider._merge_custom_provider_extra_body``) so a different model at the same endpoint
     never inherits another's ``extra_body``. Stale ``extra_body`` cleared; ``service_tier``/``speed`` kept."""
-    from agent.agent_init import _custom_provider_extra_body_for_agent
+    from agent.agent_init_custom_provider import _custom_provider_extra_body_for_agent
     # Prefer the init-time cache (agent._custom_providers); reload only if absent.
     custom_providers = getattr(agent, "_custom_providers", None)
     if custom_providers is None:

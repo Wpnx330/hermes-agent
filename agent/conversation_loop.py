@@ -1736,6 +1736,10 @@ def _run_conversation_turn(
         max_compression_attempts=getattr(agent, "max_compression_attempts", 3),
         **{f.name: getattr(_ctx, f.name.lstrip("_")) for f in fields(_LoopState) if f.name in _CTX_FIELDS},
     )
+    # Interactive premature-stop guard (agent/interactive_stop_guard.py): per-turn nudge
+    # budget and pending fired-evidence, cleared so a previous turn can never carry over.
+    agent._interactive_stop_nudges = 0
+    agent._interactive_guard_pending = None
     if (early_result := _turn_without_loop(agent, s, _ctx.plugin_block_message)) is not None:
         return early_result
 

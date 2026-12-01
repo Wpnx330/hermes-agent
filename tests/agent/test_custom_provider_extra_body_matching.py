@@ -7,7 +7,7 @@ July 2026 incident: a custom provider with a multi-model catalog
 was silently dropped — every request billed at standard tier (~2.3x).
 """
 
-from agent.agent_init import (
+from agent.agent_init_custom_provider import (
     _custom_provider_extra_body_for_agent,
     _custom_provider_model_matches,
 )
