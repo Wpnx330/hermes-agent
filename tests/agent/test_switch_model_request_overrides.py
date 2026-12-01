@@ -7,7 +7,7 @@ switch to a thinking-enabled custom provider in the TUI/CLI kept the old
 provider's extra_body.
 
 The switched-to entry is matched by provider key + base_url + model (the same
-condition agent_init._merge_custom_provider_extra_body uses at build time), so a
+condition agent.agent_init_custom_provider._merge_custom_provider_extra_body uses at build time), so a
 *different* model selected at the same named endpoint does not inherit an
 extra_body configured for another model.
 """

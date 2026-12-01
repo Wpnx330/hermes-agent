@@ -22,10 +22,12 @@ from agent.message_metadata import append_message, stamp_message_timestamp
 from agent.message_sanitization import _sanitize_surrogates
 from agent.served_model import result_model_fields
 
-# Verification-continuation nudges (verify-on-stop / pre_verify) must be stripped from
-# returned/live history to avoid role-alternation breaks; the assistant response is
-# real content and is not flagged. (#65919)
-_VERIFICATION_CONTINUATION_FLAGS = ("_verification_stop_synthetic", "_pre_verify_synthetic")
+# Verification-continuation nudges (verify-on-stop / pre_verify) and the interactive
+# premature-stop guard's nudge must be stripped from returned/live history to avoid
+# role-alternation breaks; the assistant response is real content and is not flagged. (#65919)
+_VERIFICATION_CONTINUATION_FLAGS = (
+    "_verification_stop_synthetic", "_pre_verify_synthetic", "_interactive_stop_synthetic",
+)
 
 _SENTENCE_END = {".", "!", "?", "。", "！", "？", "`", ")"}
 
@@ -85,8 +87,9 @@ def _record_kanban_budget_exhausted(
 
 
 def _drop_verification_continuation_scaffolding(messages) -> None:
-    """Remove verification-continuation nudges in place; only the synthetic nudges carry
-    these flags, so the real attempted final answer persisted to state.db survives."""
+    """Remove verification/interactive continuation nudges in place; only the synthetic
+    nudges carry these flags, so the real attempted final answer persisted to state.db
+    survives."""
     messages[:] = [
         m for m in messages
         if not (isinstance(m, dict) and any(m.get(f) for f in _VERIFICATION_CONTINUATION_FLAGS))

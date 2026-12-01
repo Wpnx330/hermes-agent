@@ -92,6 +92,21 @@ def _kanban_stop_nudge(agent, messages) -> Optional[str]:
         return None
 
 
+def _interactive_colon_stop_nudge(agent, final_msg, final_response) -> Optional[str]:
+    """The interactive premature-stop gate (``agent/interactive_stop_guard.py``, the
+    ``stops.interactive_guard`` config, OFF by default): ONE continuation nudge when an
+    interactive turn ends ``finish_reason=stop`` on a trailing colon — the cron guard's
+    mechanism (``cron/stop_guard.py``) with the same evidence directory. Cron lanes stay
+    on the cron guard; the text-final dispatch guarantees zero tool calls here."""
+    try:
+        from agent.interactive_stop_guard import interactive_colon_stop_gate
+
+        return interactive_colon_stop_gate(agent, final_msg, final_response)
+    except Exception:
+        logger.debug("interactive stop-loop check failed", exc_info=True)
+        return None
+
+
 _MAX_LSP_TURN_END_NOTES = 3
 
 
@@ -136,10 +151,16 @@ def apply_stop_gates(
     conversation_history: Any, pending_verification_response: Any,
     pending_verification_response_previewed: Any,
 ) -> StopGateVerdict:
-    """Run verify-on-stop → pre_verify hook → kanban stop guard, in that order. Nudges
-    are user-role rows appended only after the assistant answer row, so role alternation
-    holds. Hook lookups are imported lazily from their origin modules (tests patch them
-    there)."""
+    """Run verify-on-stop → pre_verify hook → kanban stop guard → the interactive
+    premature-stop guard, in that order. Nudges are user-role rows appended only after
+    the assistant answer row, so role alternation holds. Hook lookups are imported
+    lazily from their origin modules (tests patch them there)."""
+
+    # A continuation fired earlier this turn by the interactive premature-stop guard
+    # resolves with THIS response (best effort; a no-op without a pending fire).
+    from agent.interactive_stop_guard import mark_nudge_appended, resolve_pending
+    resolve_pending(
+        agent, messages, finish_reason=final_msg.get("finish_reason"), content=final_response)
 
     def _continue(nudge: str, flag: str) -> StopGateVerdict:
         """Append the synthetic nudge row and hand the turn back to the loop."""
@@ -214,6 +235,20 @@ def apply_stop_gates(
         agent._emit_diagnostic_status(
             "⚠️ Kanban worker tried to exit without a terminal board call "
             "(kanban_complete/kanban_request_review/kanban_block) — nudging to finish"
+        )
+        return verdict
+
+    _interactive_nudge = _interactive_colon_stop_nudge(agent, final_msg, final_response)
+    if _interactive_nudge:
+        _append_interim_answer(
+            agent, final_msg, messages, conversation_history,
+            "interactive-guard interim flush failed",
+        )
+        verdict = _continue(_interactive_nudge, "_interactive_stop_synthetic")
+        mark_nudge_appended(agent, len(messages))
+        logger.info(
+            "interactive stop guard: continuation nudge issued (attempt %d)",
+            getattr(agent, "_interactive_stop_nudges", 0),
         )
         return verdict
     return StopGateVerdict(

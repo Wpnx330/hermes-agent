@@ -562,6 +562,24 @@ the check can never fail the run. When a bounce happened, the evidence (what
 the model returned and the exact request that produced it) is kept under
 `logs/stop_guard/` in the profile's home directory for inspection.
 
+### Interactive guard (`stops.interactive_guard`)
+
+The same premature-stop shape also happens in interactive chat: the model fires
+its stop token right after an announcement line ("Here is the plan:"), and the
+turn reports complete while the answer is half-delivered. With
+`stops.interactive_guard: true` (off by default), chat sessions get the same
+treatment as cron jobs above — Hermes detects a clean text stop with no tool
+calls whose content ends with a literal `:`, appends one continuation nudge as
+a user message, and lets the turn finish normally. A second colon-stop in the
+same turn passes through untouched, so the guard can never loop. Cron lanes
+keep using the cron guard above; the interactive guard never touches them.
+
+Evidence for each fired nudge (the tail of the response and what the
+continuation produced) is kept under `logs/stop_guard/interactive.jsonl` in
+the profile's home directory, next to the cron captures. See
+[Premature-Stop Continuation Nudges](../configuration.md#premature-stop-continuation-nudges-stops)
+for the configuration.
+
 ### Holding a job through a closed provider usage window
 
 The mirror case: the provider says exactly how long it will stay closed. When
