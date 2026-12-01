@@ -160,6 +160,43 @@ Some tools are intercepted by `agent/tool_executor.py` (called from `agent/conve
 
 These tools modify agent state directly and return synthetic tool results without going through the registry.
 
+## Tool-Call Diagnostic Logs
+
+Two JSONL files under `<hermes_home>/logs/` capture tool-call evidence for diagnosing provider-side tool-call breakage. Both are best-effort appenders: a write failure is logged at DEBUG and never affects the turn. Both enforce a 0700 directory (re-chmod'd even when it pre-exists looser) and a 0600 file, because tool arguments may embed secrets, and rotate to a `.1` sibling past 64 MiB. The POSIX hardening (`O_NOFOLLOW` on open, `fchmod` on the created file) degrades silently on platforms that lack those calls.
+
+### `logs/tool_call_failures.jsonl` — rejected tool-call evidence (always on)
+
+`agent/turn_tool_validation.py` appends one record on every rejected tool-call batch — the strike-1/2/3 loop evidence. `stage` is `mixed_reject` (a batch mixing valid and invalid calls, rejected whole), `invalid_retry` (a rejected retry), or `recovered` (the strike-3 event, which recovers instead of exiting the turn).
+
+Record fields:
+
+- `ts_utc` — UTC timestamp
+- `session_id` — agent session id
+- `stage` — rejection stage, above
+- `attempt` — strike counter at decision time. Mixed batches record the counter WITHOUT advancing it, so their `attempt` is informational context, not a strike number.
+- `model`, `provider` — model and provider at decision time
+- `finish_reason` — provider finish reason
+- `tool_calls` — parsed entries of `{name, arguments, call_id}`; string fields are head+tail truncated past 16 KiB and flagged `truncated: true`
+- `content_raw` — tail of the assistant prose preceding the calls (16 KiB cap), `null` when there is none
+- `raw_output` — always `null` today: the pre-parse tool-call text is not retained anywhere reachable at validation time (streaming accumulators materialize deltas; non-streaming SDK responses arrive already parsed). Population site for future work: per-response `provider_data["raw_tool_call_text"]`.
+
+### `logs/tool_call_stream_tap.jsonl` — streamed delta frames (default OFF)
+
+Written by `agent/tool_call_stream_tap.py` only when env `HERMES_TOOL_CALL_TAP` is truthy (`1`/`true`/`yes`/`on` — checked per call, never cached at import). Gate off means zero I/O and zero behavior change.
+
+Purpose: verbatim streamed tool-call delta frames, recorded at the `RelayChatAccumulator.observe` feed site (`agent/chat_completion_helpers_relay.py`) before `_ToolCallAccumulator` merges them — one line per tool-call-bearing delta. Diffing the assembled message against these frames diagnoses streamed-batch assembly issues such as the first-of-batch empty name/id with intact arguments.
+
+Record fields:
+
+- `ts_utc` — UTC timestamp
+- `session_tag` — accumulator-level tag; `unknown` at the current feed site (no session tag is reachable there)
+- `index` — tool-call index carried by the delta
+- `id` — tool-call id chunk
+- `name_chunk` — function name chunk
+- `args_len` — true size of this frame's arguments fragment
+- `args_head` — first 80 characters of that fragment (preview cap only, never a full argument dump)
+- `finish_reason` — present only when the delta frame itself carries one; terminating choice frames are not tapped (documented scope of the tap)
+
 ## Callback Surfaces
 
 `AIAgent` supports platform-specific callbacks that enable real-time progress in the CLI, gateway, and ACP integrations:
@@ -227,6 +264,8 @@ After each turn:
 | `agent/conversation_loop.py` | The agent loop (`run_conversation()` body) |
 | `agent/turn_*.py` | Turn phases: iteration_prep, api_call, api_error, overflow, truncation, recovery |
 | `agent/tool_executor.py` | Tool-call execution and agent-level tool interception |
+| `agent/turn_tool_validation.py` | Tool-call validation, strike loop, `logs/tool_call_failures.jsonl` evidence |
+| `agent/tool_call_stream_tap.py` | Opt-in raw delta tap → `logs/tool_call_stream_tap.jsonl` (`HERMES_TOOL_CALL_TAP`) |
 | `agent/prompt_builder.py` | System prompt assembly from memory, skills, context files, personality |
 | `agent/context_engine.py` | ContextEngine ABC — pluggable context management |
 | `agent/context_compressor.py` | Default engine — lossy summarization algorithm |

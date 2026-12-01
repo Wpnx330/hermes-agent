@@ -182,6 +182,11 @@ _HERMES_BEHAVIORAL_VARS = frozenset({
     "HERMES_HOME_MODE",
     "HERMES_AGENT_USE_LEGACY_SESSION_KEYS",
     "HERMES_NEMO_RELAY_PLUGINS_TOML",
+    # Streamed tool-call tap (agent/tool_call_stream_tap.py). Truthy here makes
+    # every tool-call-bearing relay delta append a JSONL line under the test's
+    # redirected <hermes_home>/logs/ — per-delta file writes other tests must
+    # not inherit from a developer's shell export.
+    "HERMES_TOOL_CALL_TAP",
     # Kanban path/board pins must never leak from a developer shell or
     # dispatched worker into tests; otherwise tests can write fake tasks to
     # the real ~/.hermes/kanban.db instead of the per-test HERMES_HOME.

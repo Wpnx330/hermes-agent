@@ -15,6 +15,7 @@ from typing import Any
 from agent.chat_completion_helpers_tool_calls import _ToolCallAccumulator
 from agent.message_content import flatten_message_text
 from agent.reasoning_summaries import separate_glued_reasoning_blocks
+from agent.tool_call_stream_tap import tap_tool_call_delta
 
 
 def _tool_call_delta_view(tc_delta: Any) -> Any:
@@ -68,6 +69,10 @@ class RelayChatAccumulator:
         if isinstance(refusal, str) and refusal:
             self._refusal.append(refusal)
         for tc_delta in delta.get("tool_calls") or []:
+            # Raw-frame tap (no-op unless HERMES_TOOL_CALL_TAP is truthy): verbatim delta
+            # fields before accumulation, for the first-of-batch empty name/id diagnosis.
+            # No session tag is reachable here — the accumulator sees provider chunks only.
+            tap_tool_call_delta("unknown", tc_delta)
             self._tool_calls.feed(_tool_call_delta_view(tc_delta))
 
     def finalize(self) -> dict[str, Any]:
