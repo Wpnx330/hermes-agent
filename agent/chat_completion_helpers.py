@@ -3183,7 +3183,14 @@ class _StreamingCall(StreamingWaitMonitor):
                     pending = "".join(pending_text_parts)
                     if not (_provider_stream_text_may_be_sse(pending) or router_timeout_shim_may_follow(pending)):
                         _flush_pending_stream_text()
-                    continue
+                    if not getattr(delta, "tool_calls", None):
+                        continue
+                    # Fall through for a combined delta (last content token + call #1's
+                    # intro in one chunk, MTP): an unconditional `continue` here swallowed
+                    # that delta's own tool_calls, materializing empty name + empty call_id
+                    # with intact arguments (args-only deltas fed fine). The block below
+                    # already does flush-then-feed; its flush is a no-op when the re-check
+                    # above just flushed.
                 else:
                     self._emit_text(delta_content)
 
