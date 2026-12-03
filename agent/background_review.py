@@ -427,6 +427,26 @@ _LESSON_LAYER_BLOCK = (
     "'UPDATE: actually...' underneath it.\n\n"
 )
 
+# Owner (TRON/Chris) house laws injected into both skill-review prompts. Without these the
+# reviewer happily grows SKILL.md bodies past their tier caps and edits owner-protected skills;
+# the nightly cascade audit then flags the drift and a human re-trims - a treadmill.
+_HOUSE_LAWS_BLOCK = (
+    "HOUSE LAWS for this library (owner conventions - hard rules):\n"
+    "  \u2022 SKILL.md bodies are size-capped: program-office / hub-style skills at 15,000 chars, "
+    "action skills at 30,000. When the SKILL.md you just loaded is within ~10% of its cap (or you "
+    "cannot tell the tier), put the addition in a `references/<topic>.md` file plus a one-line "
+    "pointer in SKILL.md - do not grow a capped body.\n"
+    "  \u2022 Ratified rulings, decisions, law text, and dated incident narratives are reference-tier "
+    "content: APPEND them to the skill's standing reference file (an owner-rulings-log, a "
+    "war-stories file) or a new references/<topic>.md, leaving existing rulings untouched. The "
+    "SKILL.md body carries only the distilled always-on rule.\n"
+    "  \u2022 A refused write means the skill is owner-LOCKED (pins likewise mark owner-protected "
+    "skills). Do not retry the write, do not recreate the skill under another name - put the "
+    "suggested change in your summary. When protection status is unknown, prefer the "
+    "reference-file route over SKILL.md body edits.\n"
+    "  \u2022 Whenever you edit a SKILL.md, bump its frontmatter `version:` by a patch increment and "
+    "leave the `author:` line exactly as you found it.\n\n"
+)
 # Shared tail of the skill and combined prompts: what NOT to persist as a skill.
 _DO_NOT_CAPTURE_BLOCK = (
     " (these become persistent self-imposed constraints that bite you later when the environment "
@@ -460,7 +480,7 @@ _SKILL_REVIEW_PROMPT = (
     "Target shape of the library: CLASS-LEVEL skills, each with a SKILL.md of always-on rules and a "
     "small `references/` set of topical depth. Not a flat list of narrow one-session skills, and "
     "not an umbrella hoarding a references/ file per session. This shapes HOW you update, not "
-    "WHETHER you update.\n\n" + _LESSON_LAYER_BLOCK +
+    "WHETHER you update.\n\n" + _LESSON_LAYER_BLOCK + _HOUSE_LAWS_BLOCK +
     "Signals to look for (any one of these warrants action):\n"
     "  • User corrected your style, tone, format, legibility, or verbosity. Frustration signals "
     "like 'stop doing X', 'this is too verbose', 'don't format like this', 'why are you "
@@ -534,7 +554,7 @@ _COMBINED_REVIEW_PROMPT = (
     "outcome.\n\n"
     "Target shape of the skill library: CLASS-LEVEL skills with a SKILL.md of always-on rules and a "
     "small `references/` set of topical depth — not narrow one-session skills, and not an umbrella "
-    "hoarding a references/ file per session.\n\n" + _LESSON_LAYER_BLOCK +
+    "hoarding a references/ file per session.\n\n" + _LESSON_LAYER_BLOCK + _HOUSE_LAWS_BLOCK +
     "Signals that warrant a skill update (any one is enough):\n"
     "  • User corrected your style, tone, format, legibility, verbosity, or approach. Frustration "
     "is a FIRST-CLASS skill signal, not just a memory signal. 'stop doing X', 'don't format like "
